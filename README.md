@@ -1,5 +1,7 @@
 # IoT-Based Precision Smart Irrigation Using Temporal Transformers and SA-BiLSTM Networks
 
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/SAIRAMSSSS/smart-irrigation-ai/blob/main/Smart_Irrigation_Colab.ipynb)
+
 End-to-end Deep Learning soil moisture forecasting and predictive irrigation scheduling software platform, cleanly decoupled from the standalone ESP32 physical hardware demonstrator.
 
 ---
