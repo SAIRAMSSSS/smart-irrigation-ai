@@ -1,0 +1,5 @@
+Model,Model_Key,Display_Name,RMSE (%),MAE (%),MAPE (%),R2,Step1_RMSE (%),Step1_MAE (%),Inference_ms_per_sample,Train_Time_sec,Epochs_Trained,Parameters
+Temporal Transformer,Temporal_Transformer,Proposed 1: Temporal Transformer,4.0706,2.7573,6.553,0.5561,2.2282,1.6445,0.8548,40.78,23,126964
+Standard Transformer,Standard_Transformer,Baseline 2: Standard Transformer,4.143,2.7022,6.236,0.5401,2.0236,1.6445,0.4603,40.2,33,69926
+SA BiLSTM,SA_BiLSTM,Proposed 2: SA-BiLSTM,4.5942,3.0347,7.096,0.4345,2.3493,1.879,1.3726,38.34,23,109382
+LSTM,LSTM,Baseline 1: Stacked LSTM,5.4556,4.0181,9.398,0.2026,3.8107,3.0438,0.3975,21.07,24,32870

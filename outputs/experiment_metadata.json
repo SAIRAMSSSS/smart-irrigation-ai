@@ -1,0 +1,24 @@
+{
+  "data_source": "synthetic_physics_generator (/home/senju/Projects/smart-irrigation-ai/data/sample_sensor_data.csv)",
+  "total_rows": 4320,
+  "train_windows": 2995,
+  "val_windows": 619,
+  "test_windows": 619,
+  "lookback": 24,
+  "horizon": 6,
+  "scaler_type": "minmax",
+  "feature_columns": [
+    "soil_moisture",
+    "temperature",
+    "humidity",
+    "rainfall",
+    "solar_radiation",
+    "vpd",
+    "hour_sin",
+    "hour_cos",
+    "day_sin",
+    "day_cos"
+  ],
+  "best_model_by_rmse": "Temporal_Transformer",
+  "seed": 42
+}

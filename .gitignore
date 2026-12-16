@@ -1,0 +1,18 @@
+# Python / Virtualenv
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Compiled C binaries (rebuild locally with `make -C c_engine all`)
+c_engine/libirrigation.so
+c_engine/c_engine_test
+
+# Logs & temporary runtime artifacts
+*.log
+.DS_Store
+outputs/realtime_telemetry.csv

@@ -1,0 +1,13 @@
+[project]
+name = "smart-irrigation-ai"
+version = "1.0.0"
+description = "IoT-Based Precision Smart Irrigation Using Temporal Transformers and SA-BiLSTM Networks"
+requires-python = ">=3.10"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+filterwarnings = [
+    "ignore::DeprecationWarning",
+    "ignore::FutureWarning",
+]

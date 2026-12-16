@@ -1,0 +1,62 @@
+[
+  {
+    "Model":"Temporal Transformer",
+    "Model_Key":"Temporal_Transformer",
+    "Display_Name":"Proposed 1: Temporal Transformer",
+    "RMSE (%)":4.0706,
+    "MAE (%)":2.7573,
+    "MAPE (%)":6.553,
+    "R2":0.5561,
+    "Step1_RMSE (%)":2.2282,
+    "Step1_MAE (%)":1.6445,
+    "Inference_ms_per_sample":0.8548,
+    "Train_Time_sec":40.78,
+    "Epochs_Trained":23,
+    "Parameters":126964
+  },
+  {
+    "Model":"Standard Transformer",
+    "Model_Key":"Standard_Transformer",
+    "Display_Name":"Baseline 2: Standard Transformer",
+    "RMSE (%)":4.143,
+    "MAE (%)":2.7022,
+    "MAPE (%)":6.236,
+    "R2":0.5401,
+    "Step1_RMSE (%)":2.0236,
+    "Step1_MAE (%)":1.6445,
+    "Inference_ms_per_sample":0.4603,
+    "Train_Time_sec":40.2,
+    "Epochs_Trained":33,
+    "Parameters":69926
+  },
+  {
+    "Model":"SA BiLSTM",
+    "Model_Key":"SA_BiLSTM",
+    "Display_Name":"Proposed 2: SA-BiLSTM",
+    "RMSE (%)":4.5942,
+    "MAE (%)":3.0347,
+    "MAPE (%)":7.096,
+    "R2":0.4345,
+    "Step1_RMSE (%)":2.3493,
+    "Step1_MAE (%)":1.879,
+    "Inference_ms_per_sample":1.3726,
+    "Train_Time_sec":38.34,
+    "Epochs_Trained":23,
+    "Parameters":109382
+  },
+  {
+    "Model":"LSTM",
+    "Model_Key":"LSTM",
+    "Display_Name":"Baseline 1: Stacked LSTM",
+    "RMSE (%)":5.4556,
+    "MAE (%)":4.0181,
+    "MAPE (%)":9.398,
+    "R2":0.2026,
+    "Step1_RMSE (%)":3.8107,
+    "Step1_MAE (%)":3.0438,
+    "Inference_ms_per_sample":0.3975,
+    "Train_Time_sec":21.07,
+    "Epochs_Trained":24,
+    "Parameters":32870
+  }
+]

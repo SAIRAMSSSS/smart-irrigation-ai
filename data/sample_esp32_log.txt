@@ -1,0 +1,21 @@
+OLED: OK
+>>> Startup pump test ON
+>>> Startup pump test OFF
+System Ready
+Soil: 118 | Temp: 26.40 | Hum: 64.20 | Pump: OFF
+Soil: 125 | Temp: 26.50 | Hum: 64.00 | Pump: OFF
+Soil: 138 | Temp: 26.80 | Hum: 63.10 | Pump: OFF
+Soil: 152 | Temp: 27.10 | Hum: 62.40 | Pump: OFF
+Soil: 168 | Temp: 27.40 | Hum: 61.50 | Pump: OFF
+Soil: 185 | Temp: 27.90 | Hum: 60.20 | Pump: OFF
+Soil: 196 | Temp: 28.20 | Hum: 59.40 | Pump: OFF
+>>> PUMP ON (Soil DRY)
+Soil: 214 | Temp: 28.50 | Hum: 58.90 | Pump: ON
+Soil: 192 | Temp: 28.50 | Hum: 59.20 | Pump: ON
+Soil: 146 | Temp: 28.40 | Hum: 60.10 | Pump: ON
+Soil: 98 | Temp: 28.30 | Hum: 61.80 | Pump: ON
+>>> PUMP OFF
+Soil: 58 | Temp: 28.10 | Hum: 63.50 | Pump: OFF
+Soil: 62 | Temp: 28.00 | Hum: 64.00 | Pump: OFF
+Soil: 74 | Temp: 27.90 | Hum: 63.80 | Pump: OFF
+Soil: 88 | Temp: 27.70 | Hum: 63.20 | Pump: OFF
