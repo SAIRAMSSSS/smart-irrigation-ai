@@ -1,14 +1,20 @@
 /*
  * ESP32 Drop-In Bridge Sketch for Precision Smart Irrigation
- * Matches physical prototype wiring from sketch_oct11a.ino:
+ * Matches exact physical prototype wiring from standalone_local.ino:
  *   SDA=21, SCL=22, SOIL_PIN=34, RELAY_PIN=25 (Active-HIGH), DHT_PIN=4 (DHT22)
  *
- * Supports two easy integration modes with the developer/laptop ML server:
- *   - USE_WIFI_HTTP 1 : POST JSON to http://<LAPTOP_IP>:5000/predict and parse "pump":true/false
- *   - USE_WIFI_HTTP 0 : USB Serial fallback (prints JSON, reads "ON" / "OFF" back)
- *
- * Safety: Falls back automatically to local DRY_THRESHOLD/WET_THRESHOLD hysteresis
- * and enforces MAX_PUMP_RUN_MS (8000 ms) if Wi-Fi or the laptop server is unreachable.
+ * Designed for EASY remote linking when the ESP32 is with another person/teammate:
+ *   - Supports BOTH http:// (same Wi-Fi/hotspot) AND https:// (Cloudflare Tunnel / Cloud Server)
+ *   - Runtime configuration via Serial Monitor (saved to ESP32 Flash Preferences - NO reflashing!):
+ *       SET_URL https://xxxx.trycloudflare.com/predict
+ *       SET_WIFI MyHotspot MyPassword
+ *       SHOW_CFG
+ *       RESET_CFG
+ *   - Mode toggle:
+ *       USE_WIFI_HTTP 1 : Wi-Fi HTTP/HTTPS POST to ML server
+ *       USE_WIFI_HTTP 0 : USB Serial fallback (serial_bridge.py)
+ *   - Failsafe: Falls back automatically to local DRY_THRESHOLD/WET_THRESHOLD hysteresis
+ *     and always enforces MAX_PUMP_RUN_MS (8000 ms) locally.
  */
 
 #include <Wire.h>
@@ -20,13 +26,22 @@
 
 #if USE_WIFI_HTTP
   #include <WiFi.h>
+  #include <WiFiClientSecure.h>
   #include <HTTPClient.h>
-  const char* WIFI_SSID     = "YOUR_HOTSPOT_OR_WIFI";
-  const char* WIFI_PASSWORD = "YOUR_WIFI_PASSWORD";
-  const char* SERVER_URL    = "http://192.168.29.171:5000/predict";  // Laptop IP running server.py
+  #include <Preferences.h>
+
+  // Default placeholders (override anytime via Serial Monitor: SET_WIFI / SET_URL)
+  const char* DEFAULT_WIFI_SSID     = "YOUR_HOTSPOT_OR_WIFI";
+  const char* DEFAULT_WIFI_PASSWORD = "YOUR_WIFI_PASSWORD";
+  const char* DEFAULT_SERVER_URL    = "http://YOUR_SERVER_OR_TUNNEL_URL:5000/predict";
+
+  Preferences prefs;
+  String wifiSsid;
+  String wifiPass;
+  String serverUrl;
 #endif
 
-// --- PIN DEFINITIONS (Matches sketch_oct11a.ino) ---
+// --- PIN DEFINITIONS (Matches standalone hardware rig) ---
 #define SDA_PIN   21
 #define SCL_PIN   22
 #define SOIL_PIN  34
@@ -40,9 +55,9 @@ const int RELAY_OFF = LOW;
 // --- LOCAL FAILSAFE THRESHOLDS ---
 const int DRY_THRESHOLD = 200;
 const int WET_THRESHOLD = 60;
-const unsigned long MAX_PUMP_RUN_MS   = 8000;
-const unsigned long SWITCH_COOLDOWN   = 4000;
-const unsigned long WIFI_RETRY_MS     = 15000;
+const unsigned long MAX_PUMP_RUN_MS = 8000;
+const unsigned long SWITCH_COOLDOWN = 4000;
+const unsigned long WIFI_RETRY_MS   = 15000;
 
 Adafruit_SSD1306 display(128, 64, &Wire, -1);
 DHT dht(DHT_PIN, DHT_TYPE);
@@ -96,6 +111,60 @@ float parsePredictedSoil(const String& resp) {
   return numStr.toFloat();
 }
 
+#if USE_WIFI_HTTP
+void connectWifi() {
+  WiFi.disconnect(true);
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(wifiSsid.c_str(), wifiPass.c_str());
+  Serial.print("Connecting Wi-Fi: ");
+  Serial.println(wifiSsid);
+  unsigned long t0 = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - t0 < 10000) {
+    delay(300);
+    Serial.print(".");
+  }
+  Serial.println(WiFi.status() == WL_CONNECTED ? "\nWi-Fi OK" : "\nWi-Fi offline (local fallback)");
+}
+
+void handleSerialConfigCommands() {
+  while (Serial.available()) {
+    String cmd = Serial.readStringUntil('\n');
+    cmd.trim();
+    if (cmd.startsWith("SET_URL ")) {
+      serverUrl = cmd.substring(8);
+      serverUrl.trim();
+      prefs.putString("url", serverUrl);
+      Serial.println("Saved SERVER_URL: " + serverUrl);
+    } else if (cmd.startsWith("SET_WIFI ")) {
+      String rest = cmd.substring(9);
+      rest.trim();
+      int sp = rest.indexOf(' ');
+      if (sp > 0) {
+        wifiSsid = rest.substring(0, sp);
+        wifiPass = rest.substring(sp + 1);
+        wifiPass.trim();
+        prefs.putString("ssid", wifiSsid);
+        prefs.putString("pass", wifiPass);
+        Serial.println("Saved Wi-Fi SSID: " + wifiSsid);
+        connectWifi();
+      } else {
+        Serial.println("Usage: SET_WIFI <ssid> <password>");
+      }
+    } else if (cmd == "SHOW_CFG") {
+      Serial.println("SSID: " + wifiSsid);
+      Serial.println("URL:  " + serverUrl);
+    } else if (cmd == "RESET_CFG") {
+      prefs.clear();
+      wifiSsid = DEFAULT_WIFI_SSID;
+      wifiPass = DEFAULT_WIFI_PASSWORD;
+      serverUrl = DEFAULT_SERVER_URL;
+      Serial.println("Config reset to defaults.");
+      connectWifi();
+    }
+  }
+}
+#endif
+
 void setup() {
   Serial.begin(115200);
   analogReadResolution(12);
@@ -117,19 +186,20 @@ void setup() {
   dht.begin();
 
 #if USE_WIFI_HTTP
-  WiFi.mode(WIFI_STA);
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-  Serial.print("Connecting Wi-Fi");
-  unsigned long t0 = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - t0 < 10000) {
-    delay(300);
-    Serial.print(".");
-  }
-  Serial.println(WiFi.status() == WL_CONNECTED ? "\nWi-Fi OK" : "\nWi-Fi offline (local fallback)");
+  prefs.begin("irrig-cfg", false);
+  wifiSsid  = prefs.getString("ssid", DEFAULT_WIFI_SSID);
+  wifiPass  = prefs.getString("pass", DEFAULT_WIFI_PASSWORD);
+  serverUrl = prefs.getString("url", DEFAULT_SERVER_URL);
+  Serial.println("Commands: SET_URL <url> | SET_WIFI <ssid> <pass> | SHOW_CFG");
+  connectWifi();
 #endif
 }
 
 void loop() {
+#if USE_WIFI_HTTP
+  handleSerialConfigCommands();
+#endif
+
   int soilRaw = readSoilStable();
   float temp = dht.readTemperature();
   float hum  = dht.readHumidity();
@@ -150,12 +220,21 @@ void loop() {
     WiFi.reconnect();
   }
 
-  if (WiFi.status() == WL_CONNECTED) {
+  if (WiFi.status() == WL_CONNECTED && serverUrl.startsWith("http")) {
     HTTPClient http;
-    http.begin(SERVER_URL);
+    WiFiClientSecure secureClient;
+    int code = -1;
+
+    if (serverUrl.startsWith("https://")) {
+      secureClient.setInsecure();  // Allows Cloudflare Quick Tunnel / self-signed HTTPS
+      http.begin(secureClient, serverUrl);
+    } else {
+      http.begin(serverUrl);
+    }
+
     http.addHeader("Content-Type", "application/json");
-    http.setTimeout(3000);
-    int code = http.POST(jsonPayload);
+    http.setTimeout(3500);
+    code = http.POST(jsonPayload);
     if (code == 200) {
       String resp = http.getString();
       gotRemoteDecision = true;

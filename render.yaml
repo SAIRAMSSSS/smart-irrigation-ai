@@ -1,0 +1,9 @@
+services:
+  - type: web
+    name: smart-irrigation-ml-server
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHONHASHSEED
+        value: "42"

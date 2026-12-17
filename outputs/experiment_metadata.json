@@ -1,5 +1,5 @@
 {
-  "data_source": "synthetic_physics_generator (/home/senju/Projects/smart-irrigation-ai/data/sample_sensor_data.csv)",
+  "data_source": "synthetic_physics_generator (data/sample_sensor_data.csv)",
   "total_rows": 4320,
   "train_windows": 2995,
   "val_windows": 619,

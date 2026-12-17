@@ -10,7 +10,7 @@ End-to-end Deep Learning soil moisture forecasting and predictive irrigation sch
 
 | Layer | Role | Implementation |
 |---|---|---|
-| **Standalone Hardware Demonstrator** *(Physical Rig)* | Local closed-loop demonstration: reads capacitive soil sensor (`GPIO 34`), DHT22 temperature/humidity (`GPIO 4`), updates `0.96"` I2C OLED (`0x3C`), and switches a 1-channel active-HIGH relay (`GPIO 25`) + 12V mini diaphragm pump using local ADC hysteresis (`DRY_THRESHOLD=200`, `WET_THRESHOLD=60`, `8s` safety timeout). | [sketch_oct11a.ino](file:///home/senju/Arduino/sketch_oct11a/sketch_oct11a.ino) |
+| **Standalone Hardware Demonstrator** *(Physical Rig)* | Local closed-loop demonstration: reads capacitive soil sensor (`GPIO 34`), DHT22 temperature/humidity (`GPIO 4`), updates `0.96"` I2C OLED (`0x3C`), and switches a 1-channel active-HIGH relay (`GPIO 25`) + 12V mini diaphragm pump using local ADC hysteresis (`DRY_THRESHOLD=200`, `WET_THRESHOLD=60`, `8s` safety timeout). | [hardware/standalone_local.ino](hardware/standalone_local.ino) |
 | **Data Ingestion & Preprocessing** | Loads CSV time-series or generates a physics-informed 4,320-hour (180-day) synthetic dataset; sorts timestamps, interpolates missing values, derives VPD & cyclical time features, and performs **leak-free chronological 70/15/15 splitting** prior to scaler fitting (`lookback=24h`, `horizon=6h`). | `src/data_preprocessing.py` |
 | **ESP32 Hardware Adapter** | Parses recorded ESP32 Serial Monitor logs (`Soil: 150 \| Temp: 27.50 \| Hum: 62.00 \| Pump: OFF`) or CSVs, maps 12-bit capacitive ADC to calibrated moisture %, and renders a software mirror of the 128x64 OLED. **Live hardware is not required.** | `src/esp32_adapter.py` |
 | **Real-Time Streaming Engine** | Background USB serial reader (`pyserial`) + real-time physics stream (`1.0s`–`5.0s` ticks) feeding `@st.fragment(run_every=...)` live ML inference, rain/pump injection, and rolling decision logs. | `src/realtime_engine.py` |
@@ -52,7 +52,15 @@ smart-irrigation-ai/
 │   ├── realtime_engine.py        # Live USB serial + physics stream engine
 │   └── train_evaluate.py         # Reproducible training, evaluation, and plotting CLI
 ├── hardware/
-│   └── esp32_bridge.ino          # Drop-in ESP32 Wi-Fi HTTP + USB Serial client sketch
+│   ├── esp32_bridge.ino          # Drop-in ESP32 Wi-Fi HTTP/HTTPS + Serial client sketch
+│   └── standalone_local.ino      # Offline local threshold backup sketch
+├── scripts/
+│   ├── start_services.sh         # One-command start/stop for server.py & dashboard.py
+│   ├── expose_for_esp32.sh       # Public HTTPS Cloudflare Quick Tunnel for remote ESP32
+│   └── verify_esp32_connection.py# Repeated HTTP & PTY serial end-to-end verifier
+├── Dockerfile                    # Cloud deployment container for server.py
+├── render.yaml                   # One-click Render web service config
+├── HANDOVER_ESP32_GUIDE.md       # Simple setup guide for the person holding the ESP32
 ├── tests/                        # Pytest unit, server, serial, and Streamlit UI tests
 ├── server.py                     # FastAPI HTTP JSON server (port 5000) for ESP32
 ├── serial_bridge.py              # Zero-Wi-Fi USB Serial fallback bridge (ON/OFF)
@@ -84,7 +92,7 @@ CSV files require the following columns (common aliases such as `datetime`, `moi
 ### A. Local Setup
 
 ```bash
-cd /home/senju/Projects/smart-irrigation-ai
+cd smart-irrigation-ai
 source .venv/bin/activate
 
 # 1. (Optional) Compile and test native C engine with gcc
@@ -115,7 +123,7 @@ python -m src.train_evaluate --csv path/to/your_data.csv --lookback 24 --horizon
 
 ## 5. Computed Test Set Benchmark Results
 
-Evaluated on the held-out chronological test split (`619` windows, `lookback=24h`, `horizon=6h`, `seed=42`, `data/sample_sensor_data.csv`):
+> **Dataset Disclosure:** The benchmark below was evaluated on the **4,320-hour physics-informed synthetic dataset** (`data/sample_sensor_data.csv`, `619` chronological test windows, `lookback=24h`, `horizon=6h`, `seed=42`). To retrain and evaluate on logged ESP32 CSV sensor data, run: `python -m src.train_evaluate --csv path/to/real_esp32_data.csv`.
 
 | Model | Role | Multi-Step RMSE (%) | Multi-Step MAE (%) | MAPE (%) | R² | Step-1 RMSE (%) | Step-1 MAE (%) | Inference (ms/sample) | Parameters |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -124,9 +132,9 @@ Evaluated on the held-out chronological test split (`619` windows, `lookback=24h
 | **SA-BiLSTM** | **Proposed 2** | 4.5942 | 3.0347 | 7.096 | 0.4345 | 2.3493 | 1.8790 | 1.3726 | 109,382 |
 | Stacked LSTM | Baseline 1 | 5.4556 | 4.0181 | 9.398 | 0.2026 | 3.8107 | 3.0438 | **0.3975** | 32,870 |
 
-Key observed findings:
-- **Proposed 1 (Temporal Transformer)** achieves the lowest overall 6-hour forecast **RMSE (4.0706%)** and highest **R² (0.5561)** — a **25.4% RMSE reduction** over the Stacked LSTM baseline (`5.4556%`) and **41.5% Step-1 (`t+1h`) RMSE reduction** (`2.2282%` vs `3.8107%`).
-- **Proposed 2 (SA-BiLSTM)** improves multi-step RMSE by **15.8%** (`4.5942%` vs `5.4556%`) and Step-1 RMSE by **38.4%** (`2.3493%` vs `3.8107%`) compared to Stacked LSTM.
+Key observed findings (RMSE & MAE):
+- **Proposed 1 (Temporal Transformer)** achieves the lowest overall 6-hour forecast **RMSE (4.0706%)**, strong **MAE (2.7573%)**, and highest **R² (0.5561)** — a **25.4% RMSE reduction** and **31.4% MAE reduction** over Stacked LSTM (`5.4556%` RMSE / `4.0181%` MAE), plus a **41.5% Step-1 (`t+1h`) RMSE reduction** (`2.2282%` vs `3.8107%`).
+- **Proposed 2 (SA-BiLSTM)** achieves **4.5942% RMSE** and **3.0347% MAE** — reducing multi-step RMSE by **15.8%** and MAE by **24.5%** vs Stacked LSTM.
 
 Generated benchmark plots are saved in `outputs/plots/`:
 - `outputs/plots/actual_vs_predicted.png`
@@ -159,12 +167,23 @@ Generated benchmark plots are saved in `outputs/plots/`:
 [Client ESP32 receives command] ─► switches GPIO 25 Relay ─► 12V Pump (with 8s local safety)
 ```
 
-### Option 1: Wi-Fi HTTP Mode (Recommended for IoT Demo)
+### Option 1: Easiest Remote Link (ESP32 is With Another Person — Any Wi-Fi)
+1. Run the one-command tunnel launcher on your laptop:
+   ```bash
+   ./scripts/expose_for_esp32.sh
+   ```
+   It starts `server.py` (`:5000`), `dashboard.py` (`:8501`), and opens a public `https://xxxx.trycloudflare.com` URL.
+2. Send your teammate [HANDOVER_ESP32_GUIDE.md](HANDOVER_ESP32_GUIDE.md) and the printed `SET_URL https://xxxx.trycloudflare.com/predict` command.
+   - They flash [hardware/esp32_bridge.ino](hardware/esp32_bridge.ino) **once** and set Wi-Fi + URL in Arduino Serial Monitor (`SET_WIFI` / `SET_URL`) with zero reflashing!
+   - Alternatively, deploy `server.py` permanently via `Dockerfile` / `render.yaml`.
+
+### Option 2: Same Hotspot / LAN Wi-Fi Mode
 1. Start the inference server on your laptop/hotspot network:
    ```bash
    python server.py --port 5000
    ```
-2. Flash [hardware/esp32_bridge.ino](file:///home/senju/Projects/smart-irrigation-ai/hardware/esp32_bridge.ino) onto the client ESP32 (with `USE_WIFI_HTTP 1`, your hotspot SSID/password, and your laptop's IP in `SERVER_URL`).
+   *(If `ufw` firewall is active, run `sudo ufw allow 5000/tcp` and ensure hotspot AP isolation is OFF.)*
+2. Flash [hardware/esp32_bridge.ino](hardware/esp32_bridge.ino) onto the client ESP32 (with `USE_WIFI_HTTP 1` and `SET_WIFI` / `SET_URL http://<YOUR_LAPTOP_IP>:5000/predict`).
 3. The ESP32 POSTs `{"soil": 215, "temp": 29.1, "hum": 58.0, "is_raw_adc": true}` to `POST /predict` and receives:
    ```json
    {
@@ -179,8 +198,8 @@ Generated benchmark plots are saved in `outputs/plots/`:
    ```
 4. View incoming client ESP32 packets live in the dashboard (`streamlit run dashboard.py` → select **Client ESP32 Server Feed (`server.py`)**).
 
-### Option 2: Zero-Wi-Fi USB Serial Fallback
-1. Set `#define USE_WIFI_HTTP 0` in `hardware/esp32_bridge.ino` (or use the original `sketch_oct11a.ino` serial output).
+### Option 3: Zero-Wi-Fi USB Serial Fallback
+1. Set `#define USE_WIFI_HTTP 0` in `hardware/esp32_bridge.ino` (or use the original `hardware/standalone_local.ino` serial output).
 2. Run on your laptop:
    ```bash
    python serial_bridge.py --port /dev/ttyUSB0 --baud 115200
