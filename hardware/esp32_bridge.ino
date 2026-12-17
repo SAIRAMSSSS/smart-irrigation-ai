@@ -23,7 +23,7 @@
   #include <HTTPClient.h>
   const char* WIFI_SSID     = "YOUR_HOTSPOT_OR_WIFI";
   const char* WIFI_PASSWORD = "YOUR_WIFI_PASSWORD";
-  const char* SERVER_URL    = "http://192.168.1.100:5000/predict";  // Laptop IP running server.py
+  const char* SERVER_URL    = "http://192.168.29.171:5000/predict";  // Laptop IP running server.py
 #endif
 
 // --- PIN DEFINITIONS (Matches sketch_oct11a.ino) ---
@@ -40,8 +40,9 @@ const int RELAY_OFF = LOW;
 // --- LOCAL FAILSAFE THRESHOLDS ---
 const int DRY_THRESHOLD = 200;
 const int WET_THRESHOLD = 60;
-const unsigned long MAX_PUMP_RUN_MS = 8000;
-const unsigned long SWITCH_COOLDOWN = 4000;
+const unsigned long MAX_PUMP_RUN_MS   = 8000;
+const unsigned long SWITCH_COOLDOWN   = 4000;
+const unsigned long WIFI_RETRY_MS     = 15000;
 
 Adafruit_SSD1306 display(128, 64, &Wire, -1);
 DHT dht(DHT_PIN, DHT_TYPE);
@@ -49,8 +50,10 @@ DHT dht(DHT_PIN, DHT_TYPE);
 bool pumpOn = false;
 bool displayOK = false;
 bool serverConnected = false;
+float predictedSoilPct = -1.0;
 unsigned long pumpStartTime = 0;
 unsigned long lastSwitch = 0;
+unsigned long lastWifiRetry = 0;
 
 int readSoilStable() {
   int s[20];
@@ -80,6 +83,19 @@ void setPump(bool wantOn) {
   }
 }
 
+float parsePredictedSoil(const String& resp) {
+  int keyIdx = resp.indexOf("\"predicted_soil\"");
+  if (keyIdx < 0) return -1.0;
+  int colonIdx = resp.indexOf(':', keyIdx);
+  if (colonIdx < 0) return -1.0;
+  int endIdx = resp.indexOf(',', colonIdx + 1);
+  if (endIdx < 0) endIdx = resp.indexOf('}', colonIdx + 1);
+  if (endIdx < 0) return -1.0;
+  String numStr = resp.substring(colonIdx + 1, endIdx);
+  numStr.trim();
+  return numStr.toFloat();
+}
+
 void setup() {
   Serial.begin(115200);
   analogReadResolution(12);
@@ -101,6 +117,7 @@ void setup() {
   dht.begin();
 
 #if USE_WIFI_HTTP
+  WiFi.mode(WIFI_STA);
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
   Serial.print("Connecting Wi-Fi");
   unsigned long t0 = millis();
@@ -128,20 +145,28 @@ void loop() {
   bool remotePump = false;
 
 #if USE_WIFI_HTTP
+  if (WiFi.status() != WL_CONNECTED && (millis() - lastWifiRetry > WIFI_RETRY_MS)) {
+    lastWifiRetry = millis();
+    WiFi.reconnect();
+  }
+
   if (WiFi.status() == WL_CONNECTED) {
     HTTPClient http;
     http.begin(SERVER_URL);
     http.addHeader("Content-Type", "application/json");
-    http.setTimeout(2500);
+    http.setTimeout(3000);
     int code = http.POST(jsonPayload);
     if (code == 200) {
       String resp = http.getString();
       gotRemoteDecision = true;
       serverConnected = true;
       remotePump = (resp.indexOf("\"pump\":true") >= 0 || resp.indexOf("\"pump\": true") >= 0);
+      float parsedPred = parsePredictedSoil(resp);
+      if (parsedPred >= 0.0) predictedSoilPct = parsedPred;
       Serial.println("SERVER -> " + resp);
     } else {
       serverConnected = false;
+      Serial.println("HTTP ERR: " + String(code));
     }
     http.end();
   }
@@ -149,7 +174,7 @@ void loop() {
   // USB Serial fallback mode: send JSON, read "ON" or "OFF" from serial_bridge.py
   Serial.println(jsonPayload);
   unsigned long waitStart = millis();
-  while (millis() - waitStart < 600) {
+  while (millis() - waitStart < 800) {
     if (Serial.available()) {
       String cmd = Serial.readStringUntil('\n');
       cmd.trim();
@@ -164,6 +189,7 @@ void loop() {
     setPump(remotePump);
   } else {
     serverConnected = false;
+    predictedSoilPct = -1.0;
     if (!pumpOn && soilRaw > DRY_THRESHOLD) setPump(true);
     if (pumpOn && soilRaw < WET_THRESHOLD)  setPump(false);
   }
@@ -177,7 +203,12 @@ void loop() {
     display.clearDisplay();
     display.setTextSize(1);
     display.setTextColor(WHITE);
-    display.setCursor(0, 0);  display.print("Soil: "); display.println(soilRaw);
+    display.setCursor(0, 0);
+    display.print("Soil: "); display.print(soilRaw);
+    if (predictedSoilPct >= 0.0) {
+      display.print(" P:"); display.print(predictedSoilPct, 0); display.print("%");
+    }
+    display.println();
     display.setCursor(0, 16); display.print("Temp: "); display.print(temp, 1); display.println(" C");
     display.setCursor(0, 32); display.print("Hum:  "); display.print(hum, 1); display.println(" %");
     display.setCursor(0, 48);

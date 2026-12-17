@@ -15,6 +15,7 @@ c_engine/c_engine_test
 # Logs & temporary runtime artifacts
 *.log
 .DS_Store
+.run/
 outputs/realtime_telemetry.csv
 outputs/live_esp32_state.json
 outputs/live_esp32_state.tmp

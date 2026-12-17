@@ -305,7 +305,7 @@ def render_prediction_and_hardware_section(
                 y=hist_slice["soil_moisture"],
                 name="Observed Soil Moisture (%)",
                 mode="lines+markers",
-                line=dict(color="#111827" if not is_realtime else "#38bdf8", width=2.5),
+                line=dict(color="#38bdf8", width=2.5),
                 marker=dict(size=4),
             )
         )
