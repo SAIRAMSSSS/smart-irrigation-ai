@@ -470,5 +470,12 @@ void loop() {
 
   if (pumpOn && (millis() - pumpStartTime > MAX_PUMP_RUN_MS)) setPump(false);
   updateOLED(soilRaw, soilPct, temp, hum, lastPredSoil, modeTag);
+
+  Serial.print("Soil: "); Serial.print(soilRaw);
+  Serial.print(" | Temp: "); Serial.print(temp, 2);
+  Serial.print(" | Hum: "); Serial.print(hum, 2);
+  Serial.print(" | Pred: "); Serial.print(lastPredSoil, 1);
+  Serial.print(" | Pump: "); Serial.print(pumpOn ? "ON" : "OFF");
+  Serial.print(" | Mode: "); Serial.println(modeTag);
 }
 ```
