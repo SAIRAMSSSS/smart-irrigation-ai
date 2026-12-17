@@ -16,3 +16,5 @@ c_engine/c_engine_test
 *.log
 .DS_Store
 outputs/realtime_telemetry.csv
+outputs/live_esp32_state.json
+outputs/live_esp32_state.tmp

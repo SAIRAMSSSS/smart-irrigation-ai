@@ -49,6 +49,7 @@ from src.esp32_adapter import (  # noqa: E402
     parse_esp32_serial_lines,
     simulate_esp32_hardware_mirror,
 )
+from src.inference_service import LIVE_STATE_PATH  # noqa: E402
 from src.irrigation_scheduler import compute_irrigation_decision  # noqa: E402
 from src.models import (  # noqa: E402
     AttentionPoolingLayer,
@@ -436,6 +437,7 @@ def main() -> None:
             "Input Data Source",
             [
                 "Real-Time Live Stream",
+                "Client ESP32 Server Feed (server.py)",
                 "Dataset / Simulation Replay",
                 "Interactive Live Sensor Override",
                 "Upload Sensor CSV",
@@ -542,6 +544,44 @@ def main() -> None:
             )
 
         _realtime_fragment()
+
+    elif data_mode == "Client ESP32 Server Feed (server.py)":
+        @st.fragment(run_every=1.5)
+        def _server_feed_fragment() -> None:
+            if LIVE_STATE_PATH.exists():
+                state_data = json.loads(LIVE_STATE_PATH.read_text(encoding="utf-8"))
+                latest = state_data.get("latest") or {}
+                hist_rows = state_data.get("history") or []
+                if hist_rows:
+                    feed_df = pd.DataFrame(hist_rows)
+                    feed_df["timestamp"] = pd.to_datetime(feed_df["timestamp"])
+                    st.markdown(
+                        f'<span class="status-pill pill-live">CLIENT ESP32 LIVE FEED ({latest.get("source", "server.py").upper()})</span> '
+                        f'&nbsp; <strong>Packets:</strong> #{latest.get("packets_received", 0)} '
+                        f'&nbsp;|&nbsp; <strong>Inference:</strong> {latest.get("inference_ms", 0)} ms '
+                        f'&nbsp;|&nbsp; <strong>Last Packet:</strong> {latest.get("timestamp", "")}',
+                        unsafe_allow_html=True,
+                    )
+                    render_prediction_and_hardware_section(
+                        window_df=feed_df,
+                        selected_model=selected_model,
+                        active_profile=active_profile,
+                        rain_fcst=rain_fcst,
+                        artifacts=artifacts,
+                        lookback=lookback,
+                        is_realtime=False,
+                        step_delta_seconds=3600,
+                    )
+                    return
+            st.info(
+                "Waiting for incoming client ESP32 packets on `server.py` (port 5000) or `serial_bridge.py`.\n\n"
+                "Start the inference server with:\n```bash\npython server.py\n```\n"
+                "Or send a test ESP32 HTTP packet:\n"
+                "```bash\ncurl -X POST http://localhost:5000/predict -H 'Content-Type: application/json' "
+                "-d '{\"soil\": 215, \"temp\": 29.1, \"hum\": 58.0, \"is_raw_adc\": true}'\n```"
+            )
+
+        _server_feed_fragment()
 
     else:
         active_df = base_df.copy()

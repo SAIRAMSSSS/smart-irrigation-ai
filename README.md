@@ -46,11 +46,17 @@ smart-irrigation-ai/
 │   ├── c_bridge.py               # ctypes bridge to libirrigation.so + Python fallback
 │   ├── data_preprocessing.py     # CSV loader, synthetic generator, leak-free windowing
 │   ├── esp32_adapter.py          # ESP32 Serial/CSV parser & OLED mirror
+│   ├── inference_service.py      # Shared thread-safe ML inference & state service
 │   ├── irrigation_scheduler.py   # Threshold + predictive trajectory decision engine
 │   ├── models.py                 # LSTM, Standard Transformer, SA-BiLSTM, Temporal Transformer
+│   ├── realtime_engine.py        # Live USB serial + physics stream engine
 │   └── train_evaluate.py         # Reproducible training, evaluation, and plotting CLI
-├── tests/                        # Pytest unit, integration, and Streamlit UI tests
-├── dashboard.py                  # Interactive Streamlit UI
+├── hardware/
+│   └── esp32_bridge.ino          # Drop-in ESP32 Wi-Fi HTTP + USB Serial client sketch
+├── tests/                        # Pytest unit, server, serial, and Streamlit UI tests
+├── server.py                     # FastAPI HTTP JSON server (port 5000) for ESP32
+├── serial_bridge.py              # Zero-Wi-Fi USB Serial fallback bridge (ON/OFF)
+├── dashboard.py                  # Interactive Streamlit UI (real-time + offline modes)
 ├── Smart_Irrigation_Colab.ipynb  # Google Colab notebook
 ├── pyproject.toml
 └── requirements.txt
@@ -135,3 +141,50 @@ Generated benchmark plots are saved in `outputs/plots/`:
 - **Capacitive Soil Sensor (`GPIO 34`)**: Sampled 20 times in `readSoilStable()`, sorted, and middle-12 averaged (`esp32_read_soil_stable` in `c_engine/`). Raw 12-bit ADC values (`wet ≈ 50`, `dry ≈ 900`) map to calibrated `soil_moisture` (%).
 - **DHT22 (`GPIO 4`)**: Supplies `temperature` (°C) and `humidity` (%), used to compute Vapor Pressure Deficit (`vpd`).
 - **1-Channel Relay (`GPIO 25`) + 12V Pump**: Hardware executes local reactive hysteresis (`DRY_THRESHOLD = 200`, `WET_THRESHOLD = 60`, `MAX_PUMP_RUN_MS = 8000`). The software platform operates independently as a predictive supervisory scheduler, allowing recorded ESP32 logs (`data/sample_esp32_log.txt`) to be imported without needing a live USB connection.
+
+---
+
+## 7. Client Hardware Integration (Hardware on Client Side, ML Model on Your Laptop/Server)
+
+> **Why off-device inference?** The ESP32 (~520 KB SRAM, no FPU matrix accelerator) handles **local sensing, OLED display, and failsafe relay switching**, while the heavy **Temporal Transformer** (`126,964` params) and **SA-BiLSTM** (`109,382` params) models run on your laptop/server (`server.py` / `serial_bridge.py`) within normal compute and memory limits.
+
+```text
+[Client ESP32 + Sensors + Relay + Pump]  (standalone demo unit)
+          │  Wi-Fi HTTP POST JSON  (or USB Serial fallback)
+          ▼
+[Your Laptop / Server]
+  server.py (FastAPI :5000) ─► Temporal Transformer / SA-BiLSTM ─► Irrigation Scheduler
+          │  JSON response: {"pump": true/false, "predicted_soil": ..., "status": ...}
+          ▼
+[Client ESP32 receives command] ─► switches GPIO 25 Relay ─► 12V Pump (with 8s local safety)
+```
+
+### Option 1: Wi-Fi HTTP Mode (Recommended for IoT Demo)
+1. Start the inference server on your laptop/hotspot network:
+   ```bash
+   python server.py --port 5000
+   ```
+2. Flash [hardware/esp32_bridge.ino](file:///home/senju/Projects/smart-irrigation-ai/hardware/esp32_bridge.ino) onto the client ESP32 (with `USE_WIFI_HTTP 1`, your hotspot SSID/password, and your laptop's IP in `SERVER_URL`).
+3. The ESP32 POSTs `{"soil": 215, "temp": 29.1, "hum": 58.0, "is_raw_adc": true}` to `POST /predict` and receives:
+   ```json
+   {
+     "predicted_soil": 34.12,
+     "pump": true,
+     "pump_command": "ON",
+     "status": "DRY",
+     "next_irrigation": "Immediate (...)",
+     "recommended_water_liters": 5.6,
+     "recommended_duration_sec": 168
+   }
+   ```
+4. View incoming client ESP32 packets live in the dashboard (`streamlit run dashboard.py` → select **Client ESP32 Server Feed (`server.py`)**).
+
+### Option 2: Zero-Wi-Fi USB Serial Fallback
+1. Set `#define USE_WIFI_HTTP 0` in `hardware/esp32_bridge.ino` (or use the original `sketch_oct11a.ino` serial output).
+2. Run on your laptop:
+   ```bash
+   python serial_bridge.py --port /dev/ttyUSB0 --baud 115200
+   # Or test without hardware attached:
+   python serial_bridge.py --simulate
+   ```
+3. `serial_bridge.py` reads each serial packet, runs the ML model, and writes `ON` or `OFF` back over USB serial to actuate the relay.

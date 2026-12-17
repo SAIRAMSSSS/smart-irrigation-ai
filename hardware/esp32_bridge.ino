@@ -1,0 +1,190 @@
+/*
+ * ESP32 Drop-In Bridge Sketch for Precision Smart Irrigation
+ * Matches physical prototype wiring from sketch_oct11a.ino:
+ *   SDA=21, SCL=22, SOIL_PIN=34, RELAY_PIN=25 (Active-HIGH), DHT_PIN=4 (DHT22)
+ *
+ * Supports two easy integration modes with the developer/laptop ML server:
+ *   - USE_WIFI_HTTP 1 : POST JSON to http://<LAPTOP_IP>:5000/predict and parse "pump":true/false
+ *   - USE_WIFI_HTTP 0 : USB Serial fallback (prints JSON, reads "ON" / "OFF" back)
+ *
+ * Safety: Falls back automatically to local DRY_THRESHOLD/WET_THRESHOLD hysteresis
+ * and enforces MAX_PUMP_RUN_MS (8000 ms) if Wi-Fi or the laptop server is unreachable.
+ */
+
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+#include <DHT.h>
+
+#define USE_WIFI_HTTP 1   // Set to 0 for USB Serial fallback (serial_bridge.py)
+
+#if USE_WIFI_HTTP
+  #include <WiFi.h>
+  #include <HTTPClient.h>
+  const char* WIFI_SSID     = "YOUR_HOTSPOT_OR_WIFI";
+  const char* WIFI_PASSWORD = "YOUR_WIFI_PASSWORD";
+  const char* SERVER_URL    = "http://192.168.1.100:5000/predict";  // Laptop IP running server.py
+#endif
+
+// --- PIN DEFINITIONS (Matches sketch_oct11a.ino) ---
+#define SDA_PIN   21
+#define SCL_PIN   22
+#define SOIL_PIN  34
+#define RELAY_PIN 25
+#define DHT_PIN   4
+#define DHT_TYPE  DHT22
+
+const int RELAY_ON  = HIGH;
+const int RELAY_OFF = LOW;
+
+// --- LOCAL FAILSAFE THRESHOLDS ---
+const int DRY_THRESHOLD = 200;
+const int WET_THRESHOLD = 60;
+const unsigned long MAX_PUMP_RUN_MS = 8000;
+const unsigned long SWITCH_COOLDOWN = 4000;
+
+Adafruit_SSD1306 display(128, 64, &Wire, -1);
+DHT dht(DHT_PIN, DHT_TYPE);
+
+bool pumpOn = false;
+bool displayOK = false;
+bool serverConnected = false;
+unsigned long pumpStartTime = 0;
+unsigned long lastSwitch = 0;
+
+int readSoilStable() {
+  int s[20];
+  for (int i = 0; i < 20; i++) {
+    s[i] = analogRead(SOIL_PIN);
+    delay(5);
+  }
+  for (int i = 0; i < 19; i++) {
+    for (int j = 0; j < 19 - i; j++) {
+      if (s[j] > s[j + 1]) { int t = s[j]; s[j] = s[j + 1]; s[j + 1] = t; }
+    }
+  }
+  long sum = 0;
+  for (int i = 4; i < 16; i++) sum += s[i];
+  return sum / 12;
+}
+
+void setPump(bool wantOn) {
+  if (wantOn && !pumpOn && (millis() - lastSwitch > SWITCH_COOLDOWN)) {
+    pumpOn = true;
+    digitalWrite(RELAY_PIN, RELAY_ON);
+    pumpStartTime = millis();
+  } else if (!wantOn && pumpOn) {
+    pumpOn = false;
+    digitalWrite(RELAY_PIN, RELAY_OFF);
+    lastSwitch = millis();
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+  analogReadResolution(12);
+  analogSetPinAttenuation(SOIL_PIN, ADC_11db);
+  pinMode(RELAY_PIN, OUTPUT);
+  digitalWrite(RELAY_PIN, RELAY_OFF);
+
+  Wire.begin(SDA_PIN, SCL_PIN);
+  if (display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) {
+    displayOK = true;
+    display.clearDisplay();
+    display.setTextSize(1);
+    display.setTextColor(WHITE);
+    display.setCursor(0, 20);
+    display.println("Smart Irrigation");
+    display.println("Bridge Ready");
+    display.display();
+  }
+  dht.begin();
+
+#if USE_WIFI_HTTP
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  Serial.print("Connecting Wi-Fi");
+  unsigned long t0 = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - t0 < 10000) {
+    delay(300);
+    Serial.print(".");
+  }
+  Serial.println(WiFi.status() == WL_CONNECTED ? "\nWi-Fi OK" : "\nWi-Fi offline (local fallback)");
+#endif
+}
+
+void loop() {
+  int soilRaw = readSoilStable();
+  float temp = dht.readTemperature();
+  float hum  = dht.readHumidity();
+  if (isnan(temp)) temp = 25.0;
+  if (isnan(hum))  hum  = 60.0;
+
+  String jsonPayload = "{\"soil\":" + String(soilRaw) +
+                       ",\"temp\":" + String(temp, 2) +
+                       ",\"hum\":" + String(hum, 2) +
+                       ",\"is_raw_adc\":true}";
+
+  bool gotRemoteDecision = false;
+  bool remotePump = false;
+
+#if USE_WIFI_HTTP
+  if (WiFi.status() == WL_CONNECTED) {
+    HTTPClient http;
+    http.begin(SERVER_URL);
+    http.addHeader("Content-Type", "application/json");
+    http.setTimeout(2500);
+    int code = http.POST(jsonPayload);
+    if (code == 200) {
+      String resp = http.getString();
+      gotRemoteDecision = true;
+      serverConnected = true;
+      remotePump = (resp.indexOf("\"pump\":true") >= 0 || resp.indexOf("\"pump\": true") >= 0);
+      Serial.println("SERVER -> " + resp);
+    } else {
+      serverConnected = false;
+    }
+    http.end();
+  }
+#else
+  // USB Serial fallback mode: send JSON, read "ON" or "OFF" from serial_bridge.py
+  Serial.println(jsonPayload);
+  unsigned long waitStart = millis();
+  while (millis() - waitStart < 600) {
+    if (Serial.available()) {
+      String cmd = Serial.readStringUntil('\n');
+      cmd.trim();
+      if (cmd == "ON")  { gotRemoteDecision = true; serverConnected = true; remotePump = true; break; }
+      if (cmd == "OFF") { gotRemoteDecision = true; serverConnected = true; remotePump = false; break; }
+    }
+  }
+#endif
+
+  // Apply remote ML decision, or fallback cleanly to local threshold hysteresis
+  if (gotRemoteDecision) {
+    setPump(remotePump);
+  } else {
+    serverConnected = false;
+    if (!pumpOn && soilRaw > DRY_THRESHOLD) setPump(true);
+    if (pumpOn && soilRaw < WET_THRESHOLD)  setPump(false);
+  }
+
+  // Hardware safety timeout (always enforced locally)
+  if (pumpOn && (millis() - pumpStartTime > MAX_PUMP_RUN_MS)) {
+    setPump(false);
+  }
+
+  if (displayOK) {
+    display.clearDisplay();
+    display.setTextSize(1);
+    display.setTextColor(WHITE);
+    display.setCursor(0, 0);  display.print("Soil: "); display.println(soilRaw);
+    display.setCursor(0, 16); display.print("Temp: "); display.print(temp, 1); display.println(" C");
+    display.setCursor(0, 32); display.print("Hum:  "); display.print(hum, 1); display.println(" %");
+    display.setCursor(0, 48);
+    display.print("PUMP: "); display.print(pumpOn ? "ON " : "OFF ");
+    display.println(serverConnected ? "[AI]" : "[LOC]");
+    display.display();
+  }
+
+  delay(1500);
+}
