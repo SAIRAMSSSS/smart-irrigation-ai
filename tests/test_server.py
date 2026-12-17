@@ -45,9 +45,18 @@ def test_server_health_predict_latest_and_reset(tmp_path: Path) -> None:
     assert w_json["pump_command"] == "OFF"
     assert w_json["status"] == "WET"
 
+    # Wet ADC packet with soil_pct (soil=60 <= 100 must still be treated as raw ADC)
+    resp_wet_adc = client.post(
+        "/predict",
+        json={"soil": 60, "soil_pct": 98, "temp": 25.0, "hum": 70.0},
+    )
+    assert resp_wet_adc.status_code == 200
+    assert resp_wet_adc.json()["pump"] is False
+    assert resp_wet_adc.json()["status"] == "WET"
+
     latest = client.get("/latest")
     assert latest.status_code == 200
-    assert latest.json()["packets_received"] == 2
+    assert latest.json()["packets_received"] == 3
 
     rst = client.post("/reset")
     assert rst.status_code == 200

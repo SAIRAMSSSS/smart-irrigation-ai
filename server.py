@@ -40,12 +40,16 @@ class SensorPayload(BaseModel):
     """JSON payload sent by the client's ESP32 (or test client)."""
 
     soil: float = Field(..., description="Raw 12-bit ESP32 ADC (0-4095) or calibrated moisture % (0-100)")
+    soil_pct: float | None = Field(
+        None,
+        description="Optional pre-scaled moisture % sent alongside raw `soil` ADC",
+    )
     temp: float = Field(..., description="Temperature in Celsius from DHT22")
     hum: float = Field(..., description="Relative humidity (%) from DHT22")
     rainfall: float = Field(0.0, ge=0.0, description="Optional rainfall (mm)")
     is_raw_adc: bool | None = Field(
         None,
-        description="Set true if `soil` is raw ESP32 ADC; auto-detected (>100 => ADC) if omitted",
+        description="Set true if `soil` is raw ESP32 ADC; auto-detected (>100 or soil_pct provided) if omitted",
     )
     model: str | None = Field(None, description="Optional model override (e.g. Temporal_Transformer, SA_BiLSTM)")
     crop_profile: str | None = Field(None, description="Optional crop/soil profile preset name")
@@ -85,12 +89,17 @@ def create_app(service: InferenceService | None = None) -> FastAPI:
     @app.post("/ingest")
     @app.post("/api/v1/predict")
     def predict(payload: SensorPayload) -> dict[str, object]:
+        inferred_raw_adc = (
+            payload.is_raw_adc
+            if payload.is_raw_adc is not None
+            else (True if payload.soil_pct is not None else None)
+        )
         return svc.process_reading(
             soil=payload.soil,
             temp=payload.temp,
             hum=payload.hum,
             rainfall=payload.rainfall,
-            is_raw_adc=payload.is_raw_adc,
+            is_raw_adc=inferred_raw_adc,
             model_name=payload.model,
             crop_profile=payload.crop_profile,
             source="esp32_http",

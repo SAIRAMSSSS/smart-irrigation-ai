@@ -1,74 +1,106 @@
 /*
- * ESP32 Drop-In Bridge Sketch for Precision Smart Irrigation
- * Matches exact physical prototype wiring from standalone_local.ino:
- *   SDA=21, SCL=22, SOIL_PIN=34, RELAY_PIN=25 (Active-HIGH), DHT_PIN=4 (DHT22)
+ * IoT Precision Smart Irrigation - ESP32 Bridge
+ * Supports:
+ *   1) Wi-Fi HTTP/HTTPS mode -> POST /predict to laptop/Render server ([AI] mode)
+ *   2) Local threshold fallback [LOC] if Wi-Fi/server unreachable
+ *   3) USB Serial fallback [SER] (set USE_WIFI_HTTP 0)
  *
- * Designed for EASY remote linking when the ESP32 is with another person/teammate:
- *   - Supports BOTH http:// (same Wi-Fi/hotspot) AND https:// (Cloudflare Tunnel / Cloud Server)
- *   - Runtime configuration via Serial Monitor (saved to ESP32 Flash Preferences - NO reflashing!):
- *       SET_URL https://xxxx.trycloudflare.com/predict
- *       SET_WIFI MyHotspot MyPassword
- *       SHOW_CFG
- *       RESET_CFG
- *   - Mode toggle:
- *       USE_WIFI_HTTP 1 : Wi-Fi HTTP/HTTPS POST to ML server
- *       USE_WIFI_HTTP 0 : USB Serial fallback (serial_bridge.py)
- *   - Failsafe: Falls back automatically to local DRY_THRESHOLD/WET_THRESHOLD hysteresis
- *     and always enforces MAX_PUMP_RUN_MS (8000 ms) locally.
+ * Hardware wiring (confirmed):
+ *   Soil Moisture AOUT : GPIO 34
+ *   DHT22 DATA         : GPIO 4  (VCC -> 3V3, GND -> GND)
+ *   Relay IN           : GPIO 25 (Active-HIGH relay)
+ *   OLED I2C 0x3C      : SDA -> GPIO 21, SCL -> GPIO 22
+ *
+ * Required Arduino Libraries:
+ *   1. Adafruit SSD1306
+ *   2. Adafruit GFX Library
+ *   3. DHT sensor library (by Adafruit + Adafruit Unified Sensor)
+ *
+ * Serial commands (115200 baud, line ending = Newline or Both NL & CR):
+ *   SET_WIFI <ssid> <password>
+ *   SET_URL  <http://IP:5000/predict  OR  https://xxx.onrender.com/predict>
+ *   GET_CONFIG
  */
 
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
 #include <Wire.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
 #include <DHT.h>
+#include <Preferences.h>
 
-#define USE_WIFI_HTTP 1   // Set to 0 for USB Serial fallback (serial_bridge.py)
+// ================= MODE =================
+#define USE_WIFI_HTTP 1   // 1 = Wi-Fi HTTP/HTTPS to server, 0 = USB Serial JSON mode
 
-#if USE_WIFI_HTTP
-  #include <WiFi.h>
-  #include <WiFiClientSecure.h>
-  #include <HTTPClient.h>
-  #include <Preferences.h>
+// ================= PINS =================
+#define SOIL_PIN   34
+#define DHT_PIN    4
+#define RELAY_PIN  25
+#define DHT_TYPE   DHT22
+#define SDA_PIN    21
+#define SCL_PIN    22
 
-  // Default placeholders (override anytime via Serial Monitor: SET_WIFI / SET_URL)
-  const char* DEFAULT_WIFI_SSID     = "YOUR_HOTSPOT_OR_WIFI";
-  const char* DEFAULT_WIFI_PASSWORD = "YOUR_WIFI_PASSWORD";
-  const char* DEFAULT_SERVER_URL    = "http://YOUR_SERVER_OR_TUNNEL_URL:5000/predict";
-
-  Preferences prefs;
-  String wifiSsid;
-  String wifiPass;
-  String serverUrl;
-#endif
-
-// --- PIN DEFINITIONS (Matches standalone hardware rig) ---
-#define SDA_PIN   21
-#define SCL_PIN   22
-#define SOIL_PIN  34
-#define RELAY_PIN 25
-#define DHT_PIN   4
-#define DHT_TYPE  DHT22
-
+// ================= RELAY (Active-HIGH) =================
 const int RELAY_ON  = HIGH;
 const int RELAY_OFF = LOW;
 
-// --- LOCAL FAILSAFE THRESHOLDS ---
-const int DRY_THRESHOLD = 200;
-const int WET_THRESHOLD = 60;
-const unsigned long MAX_PUMP_RUN_MS = 8000;
-const unsigned long SWITCH_COOLDOWN = 4000;
-const unsigned long WIFI_RETRY_MS   = 15000;
+// ================= LOCAL FALLBACK THRESHOLDS =================
+const int LOCAL_DRY_THRESHOLD = 200; // Above => DRY => Pump ON
+const int LOCAL_WET_THRESHOLD = 80;  // Below => WET => Pump OFF
 
+// ================= SAFETY TIMING =================
+const unsigned long LOOP_INTERVAL_MS      = 2000;  // 2s between packets
+const unsigned long MAX_PUMP_RUN_MS       = 15000; // Hard safety cap 15s
+const unsigned long SWITCH_COOLDOWN_MS    = 4000;  // 4s cooldown
+const unsigned long WIFI_RETRY_MS         = 30000; // Retry Wi-Fi every 30s
+const unsigned long WIFI_BOOT_TIMEOUT_MS  = 8000;  // Max 8s wait at boot
+const unsigned long HTTP_TIMEOUT_MS       = 15000; // Render cold-start tolerance
+
+// ================= OBJECTS =================
 Adafruit_SSD1306 display(128, 64, &Wire, -1);
 DHT dht(DHT_PIN, DHT_TYPE);
+Preferences prefs;
 
-bool pumpOn = false;
+// ================= STATE =================
+String wifiSSID  = "";
+String wifiPass  = "";
+String serverUrl = "http://YOUR_SERVER_IP:5000/predict";
+
 bool displayOK = false;
-bool serverConnected = false;
-float predictedSoilPct = -1.0;
+bool pumpOn    = false;
 unsigned long pumpStartTime = 0;
-unsigned long lastSwitch = 0;
-unsigned long lastWifiRetry = 0;
+unsigned long lastSwitch    = 0;
+unsigned long lastLoopTime  = 0;
+unsigned long lastWifiTry   = 0;
+float lastPredSoil = 0.0;
+
+// ================= HELPERS =================
+void setPump(bool on) {
+  unsigned long now = millis();
+
+  if (on) {
+    if (!pumpOn && (now - lastSwitch > SWITCH_COOLDOWN_MS)) {
+      pumpOn = true;
+      digitalWrite(RELAY_PIN, RELAY_ON);
+      pumpStartTime = now;
+    }
+  } else {
+    if (pumpOn) {
+      pumpOn = false;
+      digitalWrite(RELAY_PIN, RELAY_OFF);
+      lastSwitch = now;
+    }
+  }
+
+  // Hard safety: force off if max run exceeded
+  if (pumpOn && (now - pumpStartTime > MAX_PUMP_RUN_MS)) {
+    pumpOn = false;
+    digitalWrite(RELAY_PIN, RELAY_OFF);
+    lastSwitch = now;
+  }
+}
 
 int readSoilStable() {
   int s[20];
@@ -78,7 +110,9 @@ int readSoilStable() {
   }
   for (int i = 0; i < 19; i++) {
     for (int j = 0; j < 19 - i; j++) {
-      if (s[j] > s[j + 1]) { int t = s[j]; s[j] = s[j + 1]; s[j + 1] = t; }
+      if (s[j] > s[j + 1]) {
+        int t = s[j]; s[j] = s[j + 1]; s[j + 1] = t;
+      }
     }
   }
   long sum = 0;
@@ -86,215 +120,282 @@ int readSoilStable() {
   return sum / 12;
 }
 
-void setPump(bool wantOn) {
-  if (wantOn && !pumpOn && (millis() - lastSwitch > SWITCH_COOLDOWN)) {
-    pumpOn = true;
-    digitalWrite(RELAY_PIN, RELAY_ON);
-    pumpStartTime = millis();
-  } else if (!wantOn && pumpOn) {
-    pumpOn = false;
-    digitalWrite(RELAY_PIN, RELAY_OFF);
-    lastSwitch = millis();
+float getJsonFloat(const String& json, const String& key) {
+  String pattern = "\"" + key + "\"";
+  int idx = json.indexOf(pattern);
+  if (idx < 0) return NAN;
+  int colon = json.indexOf(':', idx + pattern.length());
+  if (colon < 0) return NAN;
+  int i = colon + 1;
+  while (i < (int)json.length() && (json[i] == ' ' || json[i] == '\t' || json[i] == '\n' || json[i] == '\r')) i++;
+  int start = i;
+  while (i < (int)json.length() && (isDigit(json[i]) || json[i] == '-' || json[i] == '.' || json[i] == 'e' || json[i] == 'E' || json[i] == '+')) i++;
+  if (i == start) return NAN;
+  return json.substring(start, i).toFloat();
+}
+
+// Returns 1 = ON, 0 = OFF, -1 = unknown
+int getJsonPumpState(const String& json) {
+  if (json.indexOf("\"pump\":true") >= 0 || json.indexOf("\"pump\": true") >= 0) return 1;
+  if (json.indexOf("\"pump\":false") >= 0 || json.indexOf("\"pump\": false") >= 0) return 0;
+
+  int idx = json.indexOf("\"pump_command\"");
+  if (idx >= 0) {
+    if (json.indexOf("\"ON\"", idx) >= 0) return 1;
+    if (json.indexOf("\"OFF\"", idx) >= 0) return 0;
   }
+  return -1;
 }
 
-float parsePredictedSoil(const String& resp) {
-  int keyIdx = resp.indexOf("\"predicted_soil\"");
-  if (keyIdx < 0) return -1.0;
-  int colonIdx = resp.indexOf(':', keyIdx);
-  if (colonIdx < 0) return -1.0;
-  int endIdx = resp.indexOf(',', colonIdx + 1);
-  if (endIdx < 0) endIdx = resp.indexOf('}', colonIdx + 1);
-  if (endIdx < 0) return -1.0;
-  String numStr = resp.substring(colonIdx + 1, endIdx);
-  numStr.trim();
-  return numStr.toFloat();
+void updateOLED(int soilRaw, int soilPct, float temp, float hum, float pred, const String& modeTag) {
+  if (!displayOK) return;
+
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setTextColor(WHITE);
+
+  display.setCursor(0, 0);
+  display.print("Soil:");
+  display.print(soilRaw);
+  display.print(" (");
+  display.print(soilPct);
+  display.println("%)");
+
+  display.setCursor(0, 16);
+  display.print("T:");
+  display.print(temp, 1);
+  display.print("C H:");
+  display.print(hum, 0);
+  display.println("%");
+
+  display.setCursor(0, 32);
+  display.print("P:");
+  display.print(pred, 0);
+  display.print("% ");
+  display.println(modeTag);
+
+  display.setCursor(0, 50);
+  display.print("PUMP: ");
+  display.print(pumpOn ? "ON" : "OFF");
+
+  display.display();
 }
 
-#if USE_WIFI_HTTP
-void connectWifi() {
-  WiFi.disconnect(true);
+void connectWiFiWithTimeout() {
+  if (wifiSSID.length() == 0) return;
+
   WiFi.mode(WIFI_STA);
-  WiFi.begin(wifiSsid.c_str(), wifiPass.c_str());
-  Serial.print("Connecting Wi-Fi: ");
-  Serial.println(wifiSsid);
-  unsigned long t0 = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - t0 < 10000) {
-    delay(300);
-    Serial.print(".");
+  WiFi.begin(wifiSSID.c_str(), wifiPass.c_str());
+
+  unsigned long start = millis();
+  while (WiFi.status() != WL_CONNECTED && (millis() - start < WIFI_BOOT_TIMEOUT_MS)) {
+    delay(250);
   }
-  Serial.println(WiFi.status() == WL_CONNECTED ? "\nWi-Fi OK" : "\nWi-Fi offline (local fallback)");
 }
 
-void handleSerialConfigCommands() {
-  while (Serial.available()) {
-    String cmd = Serial.readStringUntil('\n');
-    cmd.trim();
-    if (cmd.startsWith("SET_URL ")) {
-      serverUrl = cmd.substring(8);
-      serverUrl.trim();
-      prefs.putString("url", serverUrl);
-      Serial.println("Saved SERVER_URL: " + serverUrl);
-    } else if (cmd.startsWith("SET_WIFI ")) {
-      String rest = cmd.substring(9);
-      rest.trim();
-      int sp = rest.indexOf(' ');
-      if (sp > 0) {
-        wifiSsid = rest.substring(0, sp);
-        wifiPass = rest.substring(sp + 1);
-        wifiPass.trim();
-        prefs.putString("ssid", wifiSsid);
-        prefs.putString("pass", wifiPass);
-        Serial.println("Saved Wi-Fi SSID: " + wifiSsid);
-        connectWifi();
-      } else {
-        Serial.println("Usage: SET_WIFI <ssid> <password>");
-      }
-    } else if (cmd == "SHOW_CFG") {
-      Serial.println("SSID: " + wifiSsid);
-      Serial.println("URL:  " + serverUrl);
-    } else if (cmd == "RESET_CFG") {
-      prefs.clear();
-      wifiSsid = DEFAULT_WIFI_SSID;
-      wifiPass = DEFAULT_WIFI_PASSWORD;
-      serverUrl = DEFAULT_SERVER_URL;
-      Serial.println("Config reset to defaults.");
-      connectWifi();
+void handleSerialCommands(String line) {
+  line.trim();
+  if (line.length() == 0) return;
+
+  if (line.startsWith("SET_WIFI ")) {
+    String rest = line.substring(9);
+    rest.trim();
+    int sp = rest.indexOf(' ');
+    if (sp > 0) {
+      wifiSSID = rest.substring(0, sp);
+      wifiPass = rest.substring(sp + 1);
+      wifiPass.trim();
+      prefs.putString("ssid", wifiSSID);
+      prefs.putString("pass", wifiPass);
+      Serial.println("WiFi saved. Reconnecting...");
+      WiFi.disconnect();
+      connectWiFiWithTimeout();
+      Serial.println(WiFi.status() == WL_CONNECTED ? "WiFi connected" : "WiFi failed (local mode)");
+    } else {
+      Serial.println("Usage: SET_WIFI <ssid> <password>");
     }
+  } else if (line.startsWith("SET_URL ")) {
+    serverUrl = line.substring(8);
+    serverUrl.trim();
+    prefs.putString("url", serverUrl);
+    Serial.print("URL saved: ");
+    Serial.println(serverUrl);
+  } else if (line == "GET_CONFIG") {
+    Serial.print("SSID: "); Serial.println(wifiSSID);
+    Serial.print("URL : "); Serial.println(serverUrl);
+    Serial.print("IP  : "); Serial.println(WiFi.localIP());
   }
 }
-#endif
 
 void setup() {
-  Serial.begin(115200);
-  analogReadResolution(12);
-  analogSetPinAttenuation(SOIL_PIN, ADC_11db);
+  // Relay safe OFF first
   pinMode(RELAY_PIN, OUTPUT);
   digitalWrite(RELAY_PIN, RELAY_OFF);
 
+  Serial.begin(115200);
+  delay(200);
+
+  analogReadResolution(12);
+  analogSetPinAttenuation(SOIL_PIN, ADC_11db);
+
+  // Load saved Wi-Fi & URL from NVS
+  prefs.begin("irrig", false);
+  wifiSSID  = prefs.getString("ssid", "");
+  wifiPass  = prefs.getString("pass", "");
+  serverUrl = prefs.getString("url", serverUrl);
+
+  // Non-blocking OLED init
   Wire.begin(SDA_PIN, SCL_PIN);
   if (display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) {
     displayOK = true;
     display.clearDisplay();
     display.setTextSize(1);
     display.setTextColor(WHITE);
-    display.setCursor(0, 20);
-    display.println("Smart Irrigation");
-    display.println("Bridge Ready");
+    display.setCursor(10, 25);
+    display.println("Irrigation Ready");
     display.display();
+    Serial.println("OLED: OK");
+  } else {
+    displayOK = false;
+    Serial.println("OLED: NOT DETECTED (continuing without OLED)");
   }
+
   dht.begin();
 
 #if USE_WIFI_HTTP
-  prefs.begin("irrig-cfg", false);
-  wifiSsid  = prefs.getString("ssid", DEFAULT_WIFI_SSID);
-  wifiPass  = prefs.getString("pass", DEFAULT_WIFI_PASSWORD);
-  serverUrl = prefs.getString("url", DEFAULT_SERVER_URL);
-  Serial.println("Commands: SET_URL <url> | SET_WIFI <ssid> <pass> | SHOW_CFG");
-  connectWifi();
+  connectWiFiWithTimeout();
+  Serial.print("WiFi status: ");
+  Serial.println(WiFi.status() == WL_CONNECTED ? "CONNECTED" : "OFFLINE (LOCAL FALLBACK)");
+#else
+  Serial.println("USB SERIAL MODE READY");
 #endif
 }
 
 void loop() {
-#if USE_WIFI_HTTP
-  handleSerialConfigCommands();
-#endif
+  // Always read serial commands for SET_WIFI / SET_URL / GET_CONFIG
+  if (Serial.available()) {
+    String line = Serial.readStringUntil('\n');
+    handleSerialCommands(line);
+  }
 
+  unsigned long now = millis();
+  if (now - lastLoopTime < LOOP_INTERVAL_MS) return;
+  lastLoopTime = now;
+
+  // Read sensors
   int soilRaw = readSoilStable();
+  int soilPct = map(soilRaw, 900, 50, 0, 100);
+  soilPct = constrain(soilPct, 0, 100);
+
   float temp = dht.readTemperature();
   float hum  = dht.readHumidity();
-  if (isnan(temp)) temp = 25.0;
-  if (isnan(hum))  hum  = 60.0;
+  if (isnan(temp)) temp = 0.0;
+  if (isnan(hum))  hum  = 0.0;
 
-  String jsonPayload = "{\"soil\":" + String(soilRaw) +
-                       ",\"temp\":" + String(temp, 2) +
-                       ",\"hum\":" + String(hum, 2) +
-                       ",\"is_raw_adc\":true}";
-
-  bool gotRemoteDecision = false;
-  bool remotePump = false;
+  String modeTag = "[LOC]";
 
 #if USE_WIFI_HTTP
-  if (WiFi.status() != WL_CONNECTED && (millis() - lastWifiRetry > WIFI_RETRY_MS)) {
-    lastWifiRetry = millis();
-    WiFi.reconnect();
+  // Retry Wi-Fi periodically if disconnected
+  if (WiFi.status() != WL_CONNECTED && (now - lastWifiTry > WIFI_RETRY_MS)) {
+    lastWifiTry = now;
+    if (wifiSSID.length() > 0) {
+      WiFi.disconnect();
+      WiFi.begin(wifiSSID.c_str(), wifiPass.c_str());
+    }
   }
 
   if (WiFi.status() == WL_CONNECTED && serverUrl.startsWith("http")) {
     HTTPClient http;
     WiFiClientSecure secureClient;
-    int code = -1;
+    http.setTimeout(HTTP_TIMEOUT_MS);
+    http.setConnectTimeout(HTTP_TIMEOUT_MS);
 
     if (serverUrl.startsWith("https://")) {
-      secureClient.setInsecure();  // Allows Cloudflare Quick Tunnel / self-signed HTTPS
+      secureClient.setInsecure();
       http.begin(secureClient, serverUrl);
     } else {
       http.begin(serverUrl);
     }
-
     http.addHeader("Content-Type", "application/json");
-    http.setTimeout(3500);
-    code = http.POST(jsonPayload);
+
+    String payload = "{\"soil\":" + String(soilRaw) +
+                     ",\"soil_pct\":" + String(soilPct) +
+                     ",\"is_raw_adc\":true" +
+                     ",\"temp\":" + String(temp, 2) +
+                     ",\"hum\":" + String(hum, 2) + "}";
+
+    int code = http.POST(payload);
     if (code == 200) {
       String resp = http.getString();
-      gotRemoteDecision = true;
-      serverConnected = true;
-      remotePump = (resp.indexOf("\"pump\":true") >= 0 || resp.indexOf("\"pump\": true") >= 0);
-      float parsedPred = parsePredictedSoil(resp);
-      if (parsedPred >= 0.0) predictedSoilPct = parsedPred;
-      Serial.println("SERVER -> " + resp);
+      Serial.print("Server resp: ");
+      Serial.println(resp);
+
+      float pred = getJsonFloat(resp, "predicted_soil");
+      if (!isnan(pred)) lastPredSoil = pred;
+
+      int pumpCmd = getJsonPumpState(resp);
+      if (pumpCmd == 1) setPump(true);
+      else if (pumpCmd == 0) setPump(false);
+
+      modeTag = "[AI]";
     } else {
-      serverConnected = false;
-      Serial.println("HTTP ERR: " + String(code));
+      // Fallback to local thresholds
+      if (soilRaw > LOCAL_DRY_THRESHOLD) setPump(true);
+      else if (soilRaw < LOCAL_WET_THRESHOLD) setPump(false);
+      lastPredSoil = soilPct;
+      modeTag = "[LOC]";
     }
     http.end();
+  } else {
+    // Offline local thresholds
+    if (soilRaw > LOCAL_DRY_THRESHOLD) setPump(true);
+    else if (soilRaw < LOCAL_WET_THRESHOLD) setPump(false);
+    lastPredSoil = soilPct;
+    modeTag = "[LOC]";
   }
+
 #else
-  // USB Serial fallback mode: send JSON, read "ON" or "OFF" from serial_bridge.py
-  Serial.println(jsonPayload);
+  // ================= USB SERIAL MODE =================
+  String outJson = "{\"soil\":" + String(soilRaw) +
+                   ",\"soil_pct\":" + String(soilPct) +
+                   ",\"is_raw_adc\":true" +
+                   ",\"temp\":" + String(temp, 2) +
+                   ",\"hum\":" + String(hum, 2) + "}";
+  Serial.println(outJson);
+
+  // Wait briefly for reply from serial_bridge.py
   unsigned long waitStart = millis();
-  while (millis() - waitStart < 800) {
+  while (millis() - waitStart < 500) {
     if (Serial.available()) {
-      String cmd = Serial.readStringUntil('\n');
-      cmd.trim();
-      if (cmd == "ON")  { gotRemoteDecision = true; serverConnected = true; remotePump = true; break; }
-      if (cmd == "OFF") { gotRemoteDecision = true; serverConnected = true; remotePump = false; break; }
+      String reply = Serial.readStringUntil('\n');
+      reply.trim();
+      if (reply == "ON" || reply.indexOf("\"pump\":true") >= 0) {
+        setPump(true);
+        break;
+      } else if (reply == "OFF" || reply.indexOf("\"pump\":false") >= 0) {
+        setPump(false);
+        break;
+      }
+      float pred = getJsonFloat(reply, "predicted_soil");
+      if (!isnan(pred)) lastPredSoil = pred;
     }
   }
+  modeTag = "[SER]";
 #endif
 
-  // Apply remote ML decision, or fallback cleanly to local threshold hysteresis
-  if (gotRemoteDecision) {
-    setPump(remotePump);
-  } else {
-    serverConnected = false;
-    predictedSoilPct = -1.0;
-    if (!pumpOn && soilRaw > DRY_THRESHOLD) setPump(true);
-    if (pumpOn && soilRaw < WET_THRESHOLD)  setPump(false);
-  }
-
-  // Hardware safety timeout (always enforced locally)
+  // Local safety cap even in AI mode
   if (pumpOn && (millis() - pumpStartTime > MAX_PUMP_RUN_MS)) {
     setPump(false);
   }
 
-  if (displayOK) {
-    display.clearDisplay();
-    display.setTextSize(1);
-    display.setTextColor(WHITE);
-    display.setCursor(0, 0);
-    display.print("Soil: "); display.print(soilRaw);
-    if (predictedSoilPct >= 0.0) {
-      display.print(" P:"); display.print(predictedSoilPct, 0); display.print("%");
-    }
-    display.println();
-    display.setCursor(0, 16); display.print("Temp: "); display.print(temp, 1); display.println(" C");
-    display.setCursor(0, 32); display.print("Hum:  "); display.print(hum, 1); display.println(" %");
-    display.setCursor(0, 48);
-    display.print("PUMP: "); display.print(pumpOn ? "ON " : "OFF ");
-    display.println(serverConnected ? "[AI]" : "[LOC]");
-    display.display();
-  }
+  // Mirror to OLED
+  updateOLED(soilRaw, soilPct, temp, hum, lastPredSoil, modeTag);
 
-  delay(1500);
+  // Helpful serial log (also parsed by serial_bridge.py)
+  Serial.print("Soil: "); Serial.print(soilRaw);
+  Serial.print(" | Temp: "); Serial.print(temp, 2);
+  Serial.print(" | Hum: "); Serial.print(hum, 2);
+  Serial.print(" | Pred: "); Serial.print(lastPredSoil, 1);
+  Serial.print(" | Pump: "); Serial.print(pumpOn ? "ON" : "OFF");
+  Serial.print(" | Mode: "); Serial.println(modeTag);
 }
